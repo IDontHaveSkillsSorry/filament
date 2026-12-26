@@ -27,6 +27,7 @@ struct App {
     elements: Mutex<Vec<ElementInfo>>,
     taken: Mutex<universal::Taken>,
     bridge: Mutex<String>,
+    openrgb: Mutex<universal::Bridge>,
     scanning: Mutex<()>,
     stopped: AtomicBool,
     workers: Mutex<Vec<Worker>>,
@@ -92,7 +93,7 @@ impl App {
     fn new(path: PathBuf) -> Self {
         let config: Config = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let app = App {
-            elements: Default::default(), taken: Default::default(), bridge: Default::default(), scanning: Default::default(), stopped: AtomicBool::new(false),
+            elements: Default::default(), taken: Default::default(), bridge: Default::default(), openrgb: Default::default(), scanning: Default::default(), stopped: AtomicBool::new(false),
             workers: Default::default(), config: Mutex::new(config), errors: Default::default(), path,
         };
         fn boxed<D: Driver + 'static>(r: Res<D>) -> Res<Box<dyn Driver>> { r.map(|d| Box::new(d) as Box<dyn Driver>) }
@@ -135,26 +136,63 @@ impl App {
         workers.push(Worker { tx, ids, join });
         true
     }
-    /// Cherche les appareils des voies universelles. Lecture seule : aucun eclairage n'est modifie.
-    fn scan(&self) {
+    /// Cherche les appareils, en laissant a OpenRGB le temps de demarrer si Filament vient de le lancer.
+    fn search(&self) {
+        for _ in 0..14 {
+            if !self.scan() || self.stopped.load(Ordering::SeqCst) { return; }
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+    }
+    /// Lance OpenRGB si l'utilisateur l'a demande. Vrai s'il tourne par nos soins.
+    fn ensure_openrgb(&self) -> Res<bool> {
+        let mut b = self.openrgb.lock().unwrap();
+        if b.running() { return Ok(true); }
+        if self.stopped.load(Ordering::SeqCst) || !self.config.lock().unwrap().openrgb { return Ok(false); }
+        let Some(exe) = universal::installed() else { return Ok(false) };
+        b.start(&exe).map(|_| true).map_err(|e| format!("démarrage impossible : {e}"))
+    }
+    /// Rend leur eclairage aux appareils d'OpenRGB, puis arrete celui que Filament a lance.
+    fn close_openrgb(&self) {
+        let _one = self.scanning.lock().unwrap();
+        let mut b = self.openrgb.lock().unwrap();
+        if !b.running() { return; }
+        let mut workers = self.workers.lock().unwrap();
+        let (gone, keep): (Vec<_>, Vec<_>) = workers.drain(..).partition(|w| w.ids.iter().any(|i| i.starts_with("orgb|")));
+        *workers = keep;
+        drop(workers);
+        for w in gone { let _ = w.tx.send(Msg::Quit); let _ = w.join.join(); }
+        self.elements.lock().unwrap().retain(|e| !e.id.starts_with("orgb|"));
+        std::thread::sleep(Duration::from_millis(500)); // le temps d'appliquer les dernieres commandes
+        b.stop();
+        self.bridge.lock().unwrap().clear();
+    }
+    /// Cherche les appareils des voies universelles sans modifier d'eclairage. Vrai si OpenRGB demarre encore.
+    fn scan(&self) -> bool {
         let _one = self.scanning.lock().unwrap();
         let mut found = false;
         let lamps = universal::lamp_arrays(&self.taken.lock().unwrap());
         for d in lamps { found |= self.add(Box::new(d)); }
+        let mut pending = false;
         let r = universal::OpenRgb::all(universal::OpenRgb::LOCAL);
         let status = match r {
             Ok(v) => {
                 let n = v.len();
+                pending = n == 0 && self.openrgb.lock().unwrap().running();
                 for d in v {
                     if !d.is_taken(&self.taken.lock().unwrap()) { found |= self.add(Box::new(d)); }
                 }
                 format!("connecté, {n} appareil{} reconnu{0}.", if n > 1 { "s" } else { "" })
             }
-            Err(e) if e.contains("introuvable") => String::new(),
+            Err(e) if e.contains("introuvable") => match self.ensure_openrgb() {
+                Ok(true) => { pending = true; "démarrage en cours.".into() }
+                Ok(false) => String::new(),
+                Err(e) => e,
+            },
             Err(e) => e,
         };
         *self.bridge.lock().unwrap() = status;
         if found { self.push(); }
+        pending
     }
     fn push(&self) {
         let c = self.config.lock().unwrap();
@@ -170,6 +208,7 @@ impl App {
     }
     fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
+        self.close_openrgb();
         for w in self.workers.lock().unwrap().drain(..) {
             let _ = w.tx.send(Msg::Quit);
             let _ = w.join.join();
@@ -185,11 +224,11 @@ fn autostart() -> bool {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Snapshot { bridge: String, elements: Vec<ElementInfo>, config: Config, autostart: bool, admin: bool, errors: BTreeMap<String, String> }
+struct Snapshot { bridge: String, openrgb_installed: bool, elements: Vec<ElementInfo>, config: Config, autostart: bool, admin: bool, errors: BTreeMap<String, String> }
 
 #[tauri::command]
 fn snapshot(app: State<App>) -> Snapshot {
-    Snapshot { bridge: app.bridge.lock().unwrap().clone(), elements: app.elements.lock().unwrap().clone(), config: app.config.lock().unwrap().clone(), autostart: autostart(), admin: bus::is_admin(), errors: app.errors.lock().unwrap().clone() }
+    Snapshot { bridge: app.bridge.lock().unwrap().clone(), openrgb_installed: universal::installed().is_some(), elements: app.elements.lock().unwrap().clone(), config: app.config.lock().unwrap().clone(), autostart: autostart(), admin: bus::is_admin(), errors: app.errors.lock().unwrap().clone() }
 }
 
 #[tauri::command]
@@ -202,10 +241,24 @@ fn count(app: State<App>) -> usize { app.elements.lock().unwrap().len() }
 #[tauri::command]
 async fn rescan(handle: AppHandle) -> Res<usize> {
     let app = handle.state::<App>();
-    app.scan();
+    app.search();
     let n = app.elements.lock().unwrap().len();
     Ok(n)
 }
+
+/// Active ou coupe la prise en charge etendue. Rend le nombre d'elements.
+#[tauri::command]
+async fn set_openrgb(handle: AppHandle, on: bool) -> Res<usize> {
+    let app = handle.state::<App>();
+    app.config.lock().unwrap().openrgb = on;
+    app.save()?;
+    if on { app.search(); } else { app.close_openrgb(); }
+    let n = app.elements.lock().unwrap().len();
+    Ok(n)
+}
+
+#[tauri::command]
+fn get_openrgb() -> Res<()> { bus::open_page("https://openrgb.org/releases.html") }
 
 #[tauri::command]
 fn update(app: State<App>, config: Config, save: bool) -> Res<()> {
@@ -271,7 +324,7 @@ fn main() {
     if let Some(pid) = args.iter().position(|a| a == "--after").and_then(|i| args.get(i + 1)?.parse().ok()) { bus::wait_for(pid); }
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
-        .invoke_handler(tauri::generate_handler![snapshot, errors, count, rescan, update, set_autostart, elevate, ready])
+        .invoke_handler(tauri::generate_handler![snapshot, errors, count, rescan, set_openrgb, get_openrgb, update, set_autostart, elevate, ready])
         .setup(|app| {
             let path = app.path().app_config_dir()?.join("config.json");
             let state = App::new(path);
@@ -281,7 +334,7 @@ fn main() {
             let h = app.handle().clone();
             std::thread::spawn(move || for wait in [0, 10, 20, 60] {
                 std::thread::sleep(Duration::from_secs(wait));
-                h.state::<App>().scan();
+                h.state::<App>().search();
             });
             let open = MenuItem::with_id(app, "open", "Ouvrir Filament", true, None::<&str>)?;
             let power = MenuItem::with_id(app, "power", "Allumer ou éteindre", true, None::<&str>)?;

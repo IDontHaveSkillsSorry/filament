@@ -17,7 +17,7 @@ function demo() {
   const E = [['msi-board', 'MSI B550-A PRO', 'Carte', m], ['msi-jrgb', 'MSI B550-A PRO', 'JRGB', m], ['msi-rb1', 'MSI B550-A PRO', 'ARGB 1', m], ['msi-rb2', 'MSI B550-A PRO', 'ARGB 2', m],
     ['gpu', 'RTX 3060', 'GPU', ['static', 'breathing', 'rainbow', 'blink', 'off']], ...[1, 2, 3, 4].map(i => ['ram-' + i, 'Vengeance RGB PRO', 'RAM ' + i, all]),
     ['corsair-1', 'Lighting Node PRO', 'Canal 1', all], ['corsair-2', 'Lighting Node PRO', 'Canal 2', all], ['apex', 'Apex Pro TKL', 'Clavier', all], ['g502-0', 'G502 HERO', 'DPI', ['static', 'breathing', 'cycle', 'off']], ['g502-1', 'G502 HERO', 'Logo', ['static', 'breathing', 'cycle', 'off']]];
-  return { elements: E.map(([id, device, name, effects]) => ({ id, device, name, effects })), config: { looks: {}, corsairLeds: 60, power: true }, autostart: false, admin: false, bridge: '', errors: { 'RAM Corsair': 'nécessite de lancer Filament en administrateur.' } };
+  return { elements: E.map(([id, device, name, effects]) => ({ id, device, name, effects })), config: { looks: {}, corsairLeds: 60, power: true }, autostart: false, admin: false, bridge: '', openrgbInstalled: false, errors: { 'RAM Corsair': 'nécessite de lancer Filament en administrateur.' } };
 }
 const call = (c, a) => T ? T.core.invoke(c, a) : Promise.resolve(c === 'snapshot' ? demo() : c === 'errors' ? {} : c === 'count' || c === 'rescan' ? els.length : null);
 
@@ -47,7 +47,7 @@ function sample(l, c1, c2, x, t) {
 }
 
 // ---------- etat
-let els = [], cfg, sel = 0, all = false, well = 'color', hsv = [20, 1, 1], preview = null, errs = {}, admin = false, bridge = '';
+let els = [], cfg, sel = 0, all = false, well = 'color', hsv = [20, 1, 1], preview = null, errs = {}, admin = false, bridge = '', orgb = false;
 const look = i => cfg.looks[els[i].id];
 const targets = () => all ? els.map((_, i) => i).filter(i => look(i).managed) : [sel];
 const active = () => all ? targets().length > 0 : look(sel).managed;
@@ -214,7 +214,13 @@ function notes() {
     const b = document.createElement('button'); b.className = 'btn solid'; b.textContent = 'Relancer en administrateur';
     b.onclick = () => call('elevate').catch(e => toast('Relance impossible : ' + e)); n.append(b);
   }
-  add('OpenRGB', bridge || 'non détecté. Pour les appareils que Filament ne connaît pas, installez OpenRGB et démarrez son serveur SDK : ils apparaîtront ici.');
+  $('openrgb').setAttribute('aria-checked', !!cfg.openrgb);
+  if (bridge) add('OpenRGB', bridge);
+  else if (!orgb) {
+    add('Un appareil manque ?', 'OpenRGB, gratuit, en fait reconnaître des centaines de plus. Installez-le, puis activez l\'option ci-dessus.');
+    const b = document.createElement('button'); b.className = 'btn solid'; b.textContent = 'Obtenir OpenRGB';
+    b.onclick = () => call('get_openrgb').catch(e => toast('Page impossible à ouvrir : ' + e)); n.append(b);
+  } else if (!cfg.openrgb) add('Un appareil manque ?', 'Activez l\'option ci-dessus. OpenRGB contacte alors tous les appareils qu\'il trouve, même ceux que vous ne pilotez pas.');
 }
 
 // ---------- menus
@@ -254,6 +260,19 @@ $('scope').onclick = e => { const v = e.target.dataset.v; if (v) { all = v === '
 $('power').onclick = () => { cfg.power = !cfg.power; push(true); paint(); };
 $('leds').onchange = e => { cfg.corsairLeds = Math.max(1, Math.min(204, Math.round(+e.target.value) || 60)); e.target.value = cfg.corsairLeds; push(true); };
 $('autostart').onclick = e => { const b = e.currentTarget, on = b.getAttribute('aria-checked') !== 'true'; call('set_autostart', { on }).then(() => b.setAttribute('aria-checked', on)).catch(x => toast('Démarrage automatique impossible : ' + x)); };
+$('openrgb').onclick = async e => {
+  const b = e.currentTarget, on = !cfg.openrgb;
+  const s = await call('snapshot'); orgb = s.openrgbInstalled; bridge = s.bridge;
+  if (on && !orgb && !bridge) { notes(); return toast('Installez d\'abord OpenRGB.'); }
+  b.disabled = true; b.setAttribute('aria-checked', on);
+  if (on) toast('Démarrage d\'OpenRGB, quelques secondes.');
+  try {
+    const n = await call('set_openrgb', { on }); cfg.openrgb = on; bridge = (await call('snapshot')).bridge;
+    if (n !== els.length) return location.reload();
+    if (on) toast('Aucun nouvel appareil trouvé.');
+  } catch (x) { toast('Réglage impossible : ' + x); }
+  b.disabled = false; notes();
+};
 $('rescan').onclick = async e => {
   const b = e.currentTarget; b.disabled = true; b.textContent = 'Recherche en cours';
   try {
@@ -271,7 +290,7 @@ document.addEventListener('contextmenu', e => e.preventDefault());
 
 async function start() {
   const s = await call('snapshot');
-  els = s.elements; cfg = s.config; errs = s.errors; admin = s.admin; bridge = s.bridge;
+  els = s.elements; cfg = s.config; errs = s.errors; admin = s.admin; bridge = s.bridge; orgb = s.openrgbInstalled;
   // Couleurs de depart variees : chaque tube s'allume deja avec un caractere propre.
   const first = SCENES.flatMap(x => x[1].slice(0, 2)).map(rgb);
   els.forEach((e, i) => { cfg.looks[e.id] ??= { managed: false, color: first[i % first.length], color2: first[(i + 3) % first.length], effect: 'static', brightness: 80, speed: 40 }; });

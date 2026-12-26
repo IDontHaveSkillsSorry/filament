@@ -25,6 +25,12 @@ fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
 
 pub fn is_admin() -> bool { unsafe { IsUserAnAdmin() != 0 } }
 
+/// Ouvre une page dans le navigateur de l'utilisateur.
+pub fn open_page(url: &str) -> Res<()> {
+    let r = unsafe { ShellExecuteW(std::ptr::null_mut(), wide("open").as_ptr(), wide(url).as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
+    if r > 32 { Ok(()) } else { Err("aucun navigateur disponible".into()) }
+}
+
 /// Relance l'application avec les droits administrateur (invite Windows).
 pub fn relaunch_as_admin() -> Res<()> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;

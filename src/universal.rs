@@ -4,6 +4,8 @@ use crate::devices::{el, Driver, Res, IDLE};
 use crate::model::*;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::process::Child;
 use std::time::Duration;
 
 fn err<E: std::fmt::Display>(e: E) -> String { e.to_string() }
@@ -391,6 +393,37 @@ impl Driver for OpenRgb {
     fn debounce(&self) -> Duration { Duration::from_millis(if self.mode.2 { 15 } else { 250 }) }
 }
 
+// ---------------------------------------------------------------- lancement d'OpenRGB
+fn find_exe(dirs: &[PathBuf]) -> Option<PathBuf> { dirs.iter().map(|d| d.join("OpenRGB.exe")).find(|p| p.is_file()) }
+
+/// OpenRGB installe, ou pose a cote de Filament.
+pub fn installed() -> Option<PathBuf> {
+    let mut dirs = vec![];
+    if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)) { dirs.extend([d.join("OpenRGB"), d]); }
+    for v in ["ProgramFiles", "ProgramFiles(x86)"] { dirs.extend(std::env::var_os(v).map(|p| PathBuf::from(p).join("OpenRGB"))); }
+    find_exe(&dirs)
+}
+
+/// OpenRGB lance par Filament. Un OpenRGB ouvert par l'utilisateur n'est jamais arrete.
+#[derive(Default)]
+pub struct Bridge { child: Option<Child> }
+impl Bridge {
+    pub fn start(&mut self, exe: &std::path::Path) -> Res<()> {
+        self.launch(exe, &["--server", "--server-host", "127.0.0.1", "--server-port", "6742", "--noautoconnect"])
+    }
+    fn launch(&mut self, exe: &std::path::Path, args: &[&str]) -> Res<()> {
+        use std::os::windows::process::CommandExt;
+        const NO_WINDOW: u32 = 0x0800_0000;
+        if self.running() { return Ok(()); }
+        self.child = Some(std::process::Command::new(exe).args(args).creation_flags(NO_WINDOW).spawn().map_err(err)?);
+        Ok(())
+    }
+    pub fn running(&mut self) -> bool { self.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None))) }
+    pub fn stop(&mut self) {
+        if let Some(mut c) = self.child.take() { let _ = c.kill(); let _ = c.wait(); }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -471,6 +504,33 @@ mod tests {
         d.tick(0.0).unwrap();
         let s = s.lock().unwrap();
         assert_ne!(s[1][19..22], s[1][31..34]);
+    }
+
+    // ---------------- lancement d'OpenRGB
+    #[test]
+    fn openrgb_is_found_in_the_first_folder_that_has_it() {
+        let d = std::env::temp_dir().join(format!("filament-essai-{}", std::process::id()));
+        let (a, b) = (d.join("a"), d.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        assert_eq!(find_exe(&[a.clone(), b.clone()]), None);
+        std::fs::write(b.join("OpenRGB.exe"), b"").unwrap();
+        let r = find_exe(&[a, b.clone()]);
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(r, Some(b.join("OpenRGB.exe")));
+    }
+    #[test]
+    fn openrgb_started_by_us_is_stopped_by_us() {
+        let mut b = Bridge::default();
+        assert!(!b.running());
+        b.launch(std::path::Path::new(r"C:\Windows\System32\ping.exe"), &["-n", "30", "127.0.0.1"]).unwrap();
+        assert!(b.running());
+        b.stop();
+        assert!(!b.running());
+    }
+    #[test]
+    fn openrgb_launch_failure_is_reported() {
+        assert!(Bridge::default().launch(std::path::Path::new(r"C:\absent\OpenRGB.exe"), &[]).is_err());
     }
 
     // ---------------- doublons

@@ -29,32 +29,38 @@ Mesures faites sur un seul PC. La ligne « 4 barrettes de RAM » vient de la ver
 
 ## Matériel pris en charge
 
-Filament reconnaît les appareils de trois façons.
+Filament vise les composants et périphériques RGB de toutes les marques, par trois voies.
 
-**1. Directement, sans autre logiciel**
+| Voie | Appareils | À faire |
+|---|---|---|
+| **Éclairage dynamique de Windows 11** | Tout appareil compatible, quelle que soit la marque | Rien, ils apparaissent tout seuls |
+| **OpenRGB** | [Des centaines de modèles](https://openrgb.org/devices.html) : cartes mères, RAM, cartes graphiques, ventilateurs, claviers, souris, casques | Installer [OpenRGB](https://openrgb.org/releases.html), puis activer **Reconnaître plus de matériel** dans les réglages |
+| **Pilotes intégrés** | Les modèles listés plus bas, sans autre logiciel | Rien |
+
+Filament démarre OpenRGB en arrière-plan, sans fenêtre, et l'arrête en quittant. À savoir :
+
+- chaque appareil reconnu par OpenRGB forme un seul élément, et doit avoir un mode direct ou fixe ;
+- à son démarrage, OpenRGB contacte tous les appareils qu'il trouve, même ceux que vous ne pilotez pas. C'est pourquoi l'option est désactivée au départ ;
+- certaines cartes mères et barrettes de RAM demandent en plus [PawnIO](https://pawnio.eu/) et les droits administrateur ;
+- cette voie a été essayée avec un serveur simulé, pas encore avec un vrai OpenRGB.
+
+<details>
+<summary><b>Modèles des pilotes intégrés</b></summary>
 
 | Appareil | Éléments | Condition | Essayé en vrai |
 |---|---|---|---|
 | MSI B550-A PRO (MS-7C56) | Carte, JRGB, ARGB 1 et 2 | | Oui |
 | MSI RTX 3060 Gaming X Trio LHR | Carte graphique | Pilote NVIDIA | Oui |
-| Corsair Vengeance RGB PRO, sur carte mère AMD | Chaque barrette | [PawnIO](https://pawnio.eu/) et droits administrateur | Oui |
+| Corsair Vengeance RGB PRO, sur carte mère AMD | Chaque barrette | PawnIO et droits administrateur | Oui |
 | Corsair Lighting Node PRO | 2 canaux | | Oui |
 | Corsair Lighting Node CORE, Commander PRO, LS100, LT100, Obsidian 1000D, SPEC-OMEGA RGB | 1 ou 2 canaux | | Non, même protocole |
 | SteelSeries Apex Pro TKL Gen 3 | Clavier | | Oui |
 | Logitech G502 HERO | DPI, logo | | Oui |
 | Autres appareils Logitech filaires annonçant la fonction HID++ `0x8070` | Selon l'appareil | | Non, même protocole |
 
-**2. Par le standard LampArray de Windows**
+</details>
 
-Tout appareil compatible avec l'éclairage dynamique de Windows 11 apparaît tout seul, quelle que soit sa marque.
-
-**3. Par OpenRGB, pour le reste**
-
-Installez [OpenRGB](https://openrgb.org/) (0.7 ou plus récent) et démarrez son serveur SDK. Les [centaines d'appareils](https://openrgb.org/devices.html) qu'il sait piloter apparaissent alors dans Filament, à condition d'avoir un mode direct ou fixe. Chaque appareil forme un seul élément. OpenRGB doit rester ouvert et consomme sa propre mémoire, en plus de Filament.
-
-Cette passerelle a été essayée avec un serveur simulé, pas encore avec un vrai OpenRGB.
-
-Un appareil manque ? Ouvrez les réglages de Filament, puis **Rechercher des appareils**.
+Un appareil manque encore ? Ouvrez une [demande](https://github.com/IDontHaveSkillsSorry/filament/issues) avec son nom exact.
 
 ## Installation
 

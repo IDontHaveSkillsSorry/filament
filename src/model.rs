@@ -55,10 +55,12 @@ pub struct Config {
     pub looks: HashMap<String, Look>,
     pub corsair_leds: u8,
     pub power: bool,
+    /// Demarrer OpenRGB avec Filament. Faux au depart : OpenRGB contacte tous les appareils qu'il trouve.
+    pub openrgb: bool,
 }
 
 impl Default for Config {
-    fn default() -> Self { Config { looks: HashMap::new(), corsair_leds: 60, power: true } }
+    fn default() -> Self { Config { looks: HashMap::new(), corsair_leds: 60, power: true, openrgb: false } }
 }
 
 impl Config {
@@ -103,6 +105,11 @@ pub fn sample(l: &Look, x: f32, t: f32) -> Rgb {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn older_config_never_starts_openrgb() {
+        let c: Config = serde_json::from_str(r#"{"looks":{},"corsairLeds":60,"power":true}"#).unwrap();
+        assert!(!c.openrgb);
+    }
     #[test]
     fn hue_primaries() {
         assert_eq!(hue(0.0), [255, 0, 0]);
