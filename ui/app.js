@@ -17,9 +17,9 @@ function demo() {
   const E = [['msi-board', 'MSI B550-A PRO', 'Carte', m], ['msi-jrgb', 'MSI B550-A PRO', 'JRGB', m], ['msi-rb1', 'MSI B550-A PRO', 'ARGB 1', m], ['msi-rb2', 'MSI B550-A PRO', 'ARGB 2', m],
     ['gpu', 'RTX 3060', 'GPU', ['static', 'breathing', 'rainbow', 'blink', 'off']], ...[1, 2, 3, 4].map(i => ['ram-' + i, 'Vengeance RGB PRO', 'RAM ' + i, all]),
     ['corsair-1', 'Lighting Node PRO', 'Canal 1', all], ['corsair-2', 'Lighting Node PRO', 'Canal 2', all], ['apex', 'Apex Pro TKL', 'Clavier', all], ['g502-0', 'G502 HERO', 'DPI', ['static', 'breathing', 'cycle', 'off']], ['g502-1', 'G502 HERO', 'Logo', ['static', 'breathing', 'cycle', 'off']]];
-  return { elements: E.map(([id, device, name, effects]) => ({ id, device, name, effects })), config: { looks: {}, corsairLeds: 60, power: true }, autostart: false, admin: false, errors: { 'RAM Corsair': 'nécessite de lancer Filament en administrateur.' } };
+  return { elements: E.map(([id, device, name, effects]) => ({ id, device, name, effects })), config: { looks: {}, corsairLeds: 60, power: true }, autostart: false, admin: false, bridge: '', errors: { 'RAM Corsair': 'nécessite de lancer Filament en administrateur.' } };
 }
-const call = (c, a) => T ? T.core.invoke(c, a) : Promise.resolve(c === 'snapshot' ? demo() : c === 'errors' ? {} : null);
+const call = (c, a) => T ? T.core.invoke(c, a) : Promise.resolve(c === 'snapshot' ? demo() : c === 'errors' ? {} : c === 'count' || c === 'rescan' ? els.length : null);
 
 // ---------- couleurs
 const hex = c => '#' + c.map(v => Math.round(v).toString(16).padStart(2, '0')).join('');
@@ -47,7 +47,7 @@ function sample(l, c1, c2, x, t) {
 }
 
 // ---------- etat
-let els = [], cfg, sel = 0, all = false, well = 'color', hsv = [20, 1, 1], preview = null, errs = {}, admin = false;
+let els = [], cfg, sel = 0, all = false, well = 'color', hsv = [20, 1, 1], preview = null, errs = {}, admin = false, bridge = '';
 const look = i => cfg.looks[els[i].id];
 const targets = () => all ? els.map((_, i) => i).filter(i => look(i).managed) : [sel];
 const active = () => all ? targets().length > 0 : look(sel).managed;
@@ -124,15 +124,15 @@ function frame(now) {
 
 // ---------- interface
 function build() {
-  const rack = $('rack'); rack.replaceChildren(); rack.classList.toggle('many', els.length > 9); rack.style.setProperty('--n', els.length);
+  const rack = $('rack'); rack.replaceChildren(); rack.classList.toggle('many', els.length > 9); rack.classList.toggle('dense', els.length > 14); rack.style.setProperty('--n', els.length);
   let g, dev;
   els.forEach((e, i) => {
     if (e.device !== dev) {
       dev = e.device; g = document.createElement('div'); g.className = 'group';
-      g.innerHTML = '<div class="row"></div><div class="dev"></div>'; g.lastChild.textContent = dev; rack.append(g);
+      g.innerHTML = '<div class="row"></div><div class="dev"></div>'; g.lastChild.textContent = g.lastChild.title = dev; g.style.setProperty('--k', 0); rack.append(g);
     }
     const b = document.createElement('button'), n = document.createElement('span');
-    b.className = 'tube'; if (els.length < 7) b.classList.add('wide'); n.textContent = e.name; b.append(n); g.firstChild.append(b);
+    b.className = 'tube'; if (els.length < 7) b.classList.add('wide'); n.textContent = e.name; b.title = `${e.name}, ${e.device}`; b.append(n); g.firstChild.append(b); g.style.setProperty('--k', g.firstChild.children.length);
     // Clic : choisir. Glisser verticalement : regler la luminosite.
     let y0, b0, moved;
     b.onpointerdown = ev => { if (ev.button) return; y0 = ev.clientY; b0 = look(i).brightness; moved = false; b.setPointerCapture(ev.pointerId); pick(i); };
@@ -214,7 +214,7 @@ function notes() {
     const b = document.createElement('button'); b.className = 'btn solid'; b.textContent = 'Relancer en administrateur';
     b.onclick = () => call('elevate').catch(e => toast('Relance impossible : ' + e)); n.append(b);
   }
-  add('Kraken NZXT', 'c\'est un écran et non un éclairage, laissé à NZXT CAM.');
+  add('OpenRGB', bridge || 'non détecté. Pour les appareils que Filament ne connaît pas, installez OpenRGB et démarrez son serveur SDK : ils apparaîtront ici.');
 }
 
 // ---------- menus
@@ -254,13 +254,24 @@ $('scope').onclick = e => { const v = e.target.dataset.v; if (v) { all = v === '
 $('power').onclick = () => { cfg.power = !cfg.power; push(true); paint(); };
 $('leds').onchange = e => { cfg.corsairLeds = Math.max(1, Math.min(204, Math.round(+e.target.value) || 60)); e.target.value = cfg.corsairLeds; push(true); };
 $('autostart').onclick = e => { const b = e.currentTarget, on = b.getAttribute('aria-checked') !== 'true'; call('set_autostart', { on }).then(() => b.setAttribute('aria-checked', on)).catch(x => toast('Démarrage automatique impossible : ' + x)); };
+$('rescan').onclick = async e => {
+  const b = e.currentTarget; b.disabled = true; b.textContent = 'Recherche en cours';
+  try {
+    const n = await call('rescan'); bridge = (await call('snapshot')).bridge;
+    if (n !== els.length) return location.reload();
+    notes(); toast('Aucun nouvel appareil trouvé.');
+  } catch (x) { toast('Recherche impossible : ' + x); }
+  b.disabled = false; b.textContent = 'Rechercher des appareils';
+};
+let held = false;
+addEventListener('pointerdown', () => held = true, true); for (const t of ['pointerup', 'pointercancel']) addEventListener(t, () => held = false, true);
 $('min').onclick = () => T?.window.getCurrentWindow().minimize();
 $('close').onclick = () => T?.window.getCurrentWindow().close();
 document.addEventListener('contextmenu', e => e.preventDefault());
 
 async function start() {
   const s = await call('snapshot');
-  els = s.elements; cfg = s.config; errs = s.errors; admin = s.admin;
+  els = s.elements; cfg = s.config; errs = s.errors; admin = s.admin; bridge = s.bridge;
   // Couleurs de depart variees : chaque tube s'allume deja avec un caractere propre.
   const first = SCENES.flatMap(x => x[1].slice(0, 2)).map(rgb);
   els.forEach((e, i) => { cfg.looks[e.id] ??= { managed: false, color: first[i % first.length], color2: first[(i + 3) % first.length], effect: 'static', brightness: 80, speed: 40 }; });
@@ -274,6 +285,8 @@ async function start() {
   await call('ready');
   setInterval(async () => {
     if (document.hidden) return;
+    // Un appareil vient d'apparaitre : l'interface se reconstruit, sauf pendant un geste ou un menu ouvert.
+    if (!held && $('settings').hidden && $('scenes').hidden && await call('count') !== els.length) return location.reload();
     const n = await call('errors'), k = Object.keys(n).find(x => n[x] !== errs[x]);
     errs = n; if (k) toast(`${k} : ${n[k]}`);
   }, 2500);

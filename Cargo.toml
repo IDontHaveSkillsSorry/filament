@@ -1,9 +1,9 @@
 [package]
 name = "filament"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Controle RGB leger pour Windows"
-license = "GPL-2.0-or-later"
+license = "GPL-2.0-only"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

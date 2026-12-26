@@ -17,6 +17,8 @@ pub trait Driver: Send {
     /// Rend la main au materiel en quittant.
     fn release(&mut self) {}
     fn debounce(&self) -> Duration { Duration::from_millis(15) }
+    /// Identifiants USB pris en charge, pour ecarter les doublons des voies universelles.
+    fn usb(&self) -> Option<(u16, u16)> { None }
 }
 
 pub const IDLE: Duration = Duration::from_secs(20);
@@ -129,13 +131,27 @@ impl Driver for Msi {
         self.touched = any;
         Ok(())
     }
+    fn usb(&self) -> Option<(u16, u16)> { Some((0x1462, 0x7C56)) }
     fn reconnect(&mut self) -> Res<()> { self.dev = msi_open()?; Ok(()) }
     fn release(&mut self) { let _ = self.apply(&vec![None; MSI_ZONES.len()], 0); }
     fn debounce(&self) -> Duration { Duration::from_millis(160) }
 }
 
 // ---------------------------------------------------------------- Corsair
-pub struct Corsair { dev: HidDevice, last: [Option<Look>; 2], leds: u8 }
+/// Boitiers partageant le meme protocole : identifiant, nom, nombre de canaux.
+const CORSAIR: [(u16, &str, usize); 7] = [
+    (0x0C0B, "Lighting Node PRO", 2), (0x0C1A, "Lighting Node CORE", 1), (0x0C10, "Commander PRO", 2), (0x0C1E, "Corsair LS100", 1),
+    (0x0C23, "Corsair LT100", 2), (0x1D00, "Obsidian 1000D", 2), (0x1D04, "SPEC-OMEGA RGB", 2),
+];
+pub struct Corsair { dev: HidDevice, model: (u16, &'static str, usize), last: Vec<Option<Look>>, leds: u8 }
+
+fn corsair_elements((pid, name, channels): (u16, &str, usize)) -> Vec<ElementInfo> {
+    let fx = [Effect::Static, Effect::Breathing, Effect::Wave, Effect::Rainbow, Effect::Cycle, Effect::Sweep, Effect::Blink, Effect::Off];
+    (1..=channels).map(|c| {
+        let id = if pid == 0x0C0B { format!("corsair-{c}") } else { format!("corsair-{pid:04x}-{c}") };
+        el(&id, name, &if channels == 1 { "Canal".into() } else { format!("Canal {c}") }, &fx)
+    }).collect()
+}
 
 fn corsair_effect(ch: u8, leds: u8, l: &Look) -> [u8; 65] {
     let mut b = [0u8; 65];
@@ -159,8 +175,9 @@ fn corsair_effect(ch: u8, leds: u8, l: &Look) -> [u8; 65] {
 }
 
 impl Corsair {
-    fn open() -> Res<HidDevice> { open(0x1B1C, 0x0C0B, |_| true) }
-    pub fn new() -> Res<Self> { Ok(Corsair { dev: Self::open()?, last: [None, None], leds: 0 }) }
+    pub fn all() -> Vec<Self> {
+        CORSAIR.into_iter().filter_map(|m| Some(Corsair { dev: open(0x1B1C, m.0, |_| true).ok()?, model: m, last: vec![None; m.2], leds: 0 })).collect()
+    }
     fn send(&self, b: &[u8; 65]) -> Res<()> {
         self.dev.write(b).map_err(err)?;
         let mut r = [0u8; 17];
@@ -175,13 +192,11 @@ impl Corsair {
 }
 
 impl Driver for Corsair {
-    fn elements(&self) -> Vec<ElementInfo> {
-        let fx = [Effect::Static, Effect::Breathing, Effect::Wave, Effect::Rainbow, Effect::Cycle, Effect::Sweep, Effect::Blink, Effect::Off];
-        vec![el("corsair-1", "Lighting Node PRO", "Canal 1", &fx), el("corsair-2", "Lighting Node PRO", "Canal 2", &fx)]
-    }
+    fn elements(&self) -> Vec<ElementInfo> { corsair_elements(self.model) }
+    fn usb(&self) -> Option<(u16, u16)> { Some((0x1B1C, self.model.0)) }
     fn apply(&mut self, looks: &[Option<Look>], leds: u8) -> Res<()> {
         let mut dirty = false;
-        for ch in 0..2usize {
+        for ch in 0..self.model.2 {
             if looks[ch] == self.last[ch] && leds == self.leds { continue; }
             if let Some(l) = &looks[ch] {
                 let c = ch as u8;
@@ -203,15 +218,21 @@ impl Driver for Corsair {
         if self.last.iter().any(Option::is_some) { self.cmd(0x33, 0xFF, 0)?; }
         Ok(Duration::from_secs(8))
     }
-    fn reconnect(&mut self) -> Res<()> { self.dev = Self::open()?; self.last = [None, None]; Ok(()) }
+    fn reconnect(&mut self) -> Res<()> { self.dev = open(0x1B1C, self.model.0, |_| true)?; self.last.fill(None); Ok(()) }
     fn debounce(&self) -> Duration { Duration::from_millis(40) }
 }
 
 // ---------------------------------------------------------------- Logitech
 const SW: u8 = 0x0B; // identifiant logiciel, pour distinguer nos reponses de celles de G HUB
 
+const G502: u16 = 0xC08B;
+fn logi_ids(pid: u16, product: &str, zone: u8) -> (String, String) {
+    if pid == G502 { return (format!("g502-{zone}"), "G502 HERO".into()); }
+    let short = product.trim().trim_start_matches("Logitech ").trim_end_matches(" Gaming Mouse").trim();
+    (format!("logi-{pid:04x}-{zone}"), if short.is_empty() { "Logitech".into() } else { short.into() })
+}
 struct Led { zone: u8, name: String, fx: Vec<(u8, u16)> }
-pub struct Logitech { dev: HidDevice, feature: u8, leds: Vec<Led>, active: bool }
+pub struct Logitech { dev: HidDevice, pid: u16, name: String, feature: u8, leds: Vec<Led>, active: bool }
 
 fn fap(dev: &HidDevice, feature: u8, func: u8, data: &[u8]) -> Res<[u8; 16]> {
     let mut b = [0u8; 20];
@@ -222,10 +243,10 @@ fn fap(dev: &HidDevice, feature: u8, func: u8, data: &[u8]) -> Res<[u8; 16]> {
         let mut r = [0u8; 64];
         let n = dev.read_timeout(&mut r, 150).map_err(err)?;
         if n == 0 { break; }
-        if r[2] == 0xFF && r[3] == feature && r[4] == (func | SW) { return Err(format!("La souris a refuse la commande (code {})", r[5])); }
+        if r[2] == 0xFF && r[3] == feature && r[4] == (func | SW) { return Err(format!("L'appareil a refuse la commande (code {})", r[5])); }
         if r[2] == feature && r[3] == (func | SW) { return Ok(r[4..20].try_into().unwrap()); }
     }
-    Err("La souris ne repond pas".into())
+    Err("L'appareil Logitech ne repond pas".into())
 }
 
 fn logi_effect(zone: u8, idx: u8, code: u16, l: &Look) -> [u8; 13] {
@@ -243,16 +264,27 @@ fn logi_effect(zone: u8, idx: u8, code: u16, l: &Look) -> [u8; 13] {
 }
 
 impl Logitech {
-    fn open() -> Res<HidDevice> { open(0x046D, 0xC08B, |d| d.usage_page() == 0xFF00 && d.usage() == 2) }
-    pub fn new() -> Res<Self> {
-        let dev = Self::open()?;
+    fn open(pid: u16) -> Res<HidDevice> { open(0x046D, pid, |d| d.usage_page() == 0xFF00 && d.usage() == 2) }
+    /// Tout appareil Logitech filaire qui annonce lui-meme la fonction d'eclairage 0x8070.
+    pub fn all() -> Vec<Self> {
+        let Ok(api) = HidApi::new() else { return vec![] };
+        let mut seen = vec![];
+        api.device_list().filter(|d| d.vendor_id() == 0x046D && d.usage_page() == 0xFF00 && d.usage() == 2).filter_map(|d| {
+            let pid = d.product_id();
+            if seen.contains(&pid) { return None; }
+            seen.push(pid);
+            Self::new(pid, d.product_string().unwrap_or("Logitech")).ok()
+        }).collect()
+    }
+    fn new(pid: u16, name: &str) -> Res<Self> {
+        let dev = Self::open(pid)?;
         let feature = fap(&dev, 0, 0x00, &[0x80, 0x70])?[0];
-        if feature == 0 { return Err("Eclairage de la souris non reconnu".into()); }
+        if feature == 0 { return Err("Eclairage non reconnu".into()); }
         let count = fap(&dev, feature, 0x00, &[])?[0].min(8);
         let mut leds = vec![];
         for i in 0..count {
             let r = fap(&dev, feature, 0x10, &[i])?;
-            let name = match (r[1] as u16) << 8 | r[2] as u16 { 1 => "DPI".into(), 2 => "Logo".into(), _ => format!("Zone {}", i + 1) };
+            let name = match (r[1] as u16) << 8 | r[2] as u16 { 1 if pid == G502 => "DPI".into(), 2 => "Logo".into(), _ => format!("Zone {}", i + 1) };
             let mut fx = vec![];
             for k in 0..r[3].min(16) {
                 let e = fap(&dev, feature, 0x20, &[i, k])?;
@@ -260,8 +292,8 @@ impl Logitech {
             }
             leds.push(Led { zone: i, name, fx });
         }
-        if leds.is_empty() { return Err("Aucune LED annoncee par la souris".into()); }
-        Ok(Logitech { dev, feature, leds, active: false })
+        if leds.is_empty() { return Err("Aucune LED annoncee".into()); }
+        Ok(Logitech { dev, pid, name: name.into(), feature, leds, active: false })
     }
 }
 
@@ -273,7 +305,8 @@ impl Driver for Logitech {
             if has(0x0A) { fx.push(Effect::Breathing); }
             if has(0x03) { fx.push(Effect::Cycle); }
             fx.push(Effect::Off);
-            el(&format!("g502-{}", l.zone), "G502 HERO", &l.name, &fx)
+            let (id, device) = logi_ids(self.pid, &self.name, l.zone);
+            el(&id, &device, &l.name, &fx)
         }).collect()
     }
     fn apply(&mut self, looks: &[Option<Look>], _: u8) -> Res<()> {
@@ -286,12 +319,13 @@ impl Driver for Logitech {
             let Some(l) = look else { continue };
             let want = match l.effect { Effect::Breathing => 0x0A, Effect::Cycle => 0x03, _ => 0x01 };
             let (idx, code) = led.fx.iter().find(|f| f.1 == want).or_else(|| led.fx.iter().find(|f| f.1 == 1)).copied()
-                .ok_or("Effet absent de la souris")?;
+                .ok_or("Effet absent de l'appareil")?;
             fap(&self.dev, self.feature, 0x30, &logi_effect(led.zone, idx, code, l))?;
         }
         Ok(())
     }
-    fn reconnect(&mut self) -> Res<()> { self.dev = Self::open()?; self.active = false; Ok(()) }
+    fn reconnect(&mut self) -> Res<()> { self.dev = Self::open(self.pid)?; self.active = false; Ok(()) }
+    fn usb(&self) -> Option<(u16, u16)> { Some((0x046D, self.pid)) }
     fn release(&mut self) { if self.active { let _ = fap(&self.dev, self.feature, 0x80, &[0, 0]); } }
 }
 
@@ -351,6 +385,7 @@ impl Driver for Apex {
         Ok(if matches!(l.effect, Effect::Static | Effect::Off) { IDLE } else { Duration::from_millis(33) })
     }
     fn reconnect(&mut self) -> Res<()> { self.dev = Self::open()?; self.active = false; Ok(()) }
+    fn usb(&self) -> Option<(u16, u16)> { Some((0x1038, 0x1642)) }
     fn release(&mut self) { let _ = self.apply(&[None], 0); }
 }
 
@@ -404,6 +439,17 @@ mod tests {
         assert_eq!(corsair_effect(0, 60, &on(Effect::Off))[10..16], [0; 6]);
     }
     #[test]
+    fn corsair_models_keep_existing_ids() {
+        let ids = |i: usize| corsair_elements(CORSAIR[i]).into_iter().map(|e| e.id).collect::<Vec<_>>();
+        assert_eq!(ids(0), ["corsair-1", "corsair-2"]);
+        assert_eq!(ids(1), ["corsair-0c1a-1"]);
+    }
+    #[test]
+    fn logitech_models_keep_existing_ids() {
+        assert_eq!(logi_ids(0xC08B, "G502 HERO Gaming Mouse", 1), ("g502-1".into(), "G502 HERO".into()));
+        assert_eq!(logi_ids(0xC083, "G403 Prodigy Gaming Mouse", 0), ("logi-c083-0".into(), "G403 Prodigy".into()));
+    }
+    #[test]
     fn logitech_layout() {
         assert_eq!(logi_effect(1, 4, 1, &on(Effect::Static))[..5], [1, 4, 10, 20, 30]);
         let c = logi_effect(0, 2, 3, &on(Effect::Cycle));
@@ -443,9 +489,12 @@ fn probe() {
     show("MSI", Msi::new().map(|d| { println!("MSI etat: {:02X?}", d.original); d.elements() }));
     show("GPU", crate::bus::Gpu::new().map(|d| { for r in [0x22u8, 0x30, 0x31, 0x32, 0x36, 0x38] { println!("GPU {r:02X} = {:02X?}", d.get(r)); } d.elements() }));
     show("RAM", crate::bus::Ram::new().map(|d| d.elements()));
-    show("Corsair", Corsair::new().map(|d| d.elements()));
+    for d in Corsair::all() { show("Corsair", Ok(d.elements())); }
     show("Apex", Apex::new().map(|d| d.elements()));
-    show("G502", Logitech::new().map(|d| { println!("feature {}", d.feature); d.elements() }));
+    for d in Logitech::all() { show("Logitech", Ok(d.elements())); }
+    for d in crate::universal::lamp_arrays(&Default::default()) { show("LampArray", Ok(d.elements())); }
+    let t = crate::universal::Taken { hid: vec![(0x046D, G502)], ..Default::default() };
+    println!("LampArray sans doublon : {}", crate::universal::lamp_arrays(&t).len());
 }
 
 /// Essai reel : bleu 3 s, puis restitution.
@@ -467,8 +516,8 @@ fn try_live<D: Driver>(name: &str, d: Res<D>) {
     println!("{name}: OK, {n} element(s), {frames} envois");
 }
 #[cfg(test)] #[test] #[ignore] fn live_apex() { try_live("Apex", Apex::new()); }
-#[cfg(test)] #[test] #[ignore] fn live_g502() { try_live("G502", Logitech::new()); }
-#[cfg(test)] #[test] #[ignore] fn live_corsair() { try_live("Corsair", Corsair::new()); }
+#[cfg(test)] #[test] #[ignore] fn live_g502() { try_live("G502", Logitech::all().into_iter().next().ok_or("absente".into())); }
+#[cfg(test)] #[test] #[ignore] fn live_corsair() { try_live("Corsair", Corsair::all().into_iter().next().ok_or("absent".into())); }
 #[cfg(test)] #[test] #[ignore] fn live_gpu() {
     let g = crate::bus::Gpu::new().expect("GPU");
     let read = |g: &crate::bus::Gpu| [0x36u8, 0x38, 0x30, 0x31, 0x32, 0x22].map(|r| g.get(r).unwrap());
@@ -497,3 +546,4 @@ fn try_live<D: Driver>(name: &str, d: Res<D>) {
     d.dev.get_feature_report(&mut raw).unwrap();
     assert_eq!(raw[MSI_CORSAIR_COUNT], 4, "octet JCORSAIR stable");
 }
+#[cfg(test)] #[test] #[ignore] fn live_lamp() { try_live("LampArray", crate::universal::lamp_arrays(&Default::default()).into_iter().next().ok_or("absent".into())); }

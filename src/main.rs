@@ -2,12 +2,14 @@
 mod bus;
 mod devices;
 mod model;
+mod universal;
 
 use devices::{Driver, Res};
 use model::*;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -22,7 +24,11 @@ type Errors = Arc<Mutex<BTreeMap<String, String>>>;
 struct Worker { tx: Sender<Msg>, ids: Vec<String>, join: JoinHandle<()> }
 
 struct App {
-    elements: Vec<ElementInfo>,
+    elements: Mutex<Vec<ElementInfo>>,
+    taken: Mutex<universal::Taken>,
+    bridge: Mutex<String>,
+    scanning: Mutex<()>,
+    stopped: AtomicBool,
     workers: Mutex<Vec<Worker>>,
     config: Mutex<Config>,
     errors: Errors,
@@ -80,35 +86,75 @@ fn work(mut d: Box<dyn Driver>, name: String, rx: Receiver<Msg>, errors: Errors)
     }
 }
 
+fn absent(e: &str) -> bool { ["Appareil introuvable", "pilote NVIDIA introuvable", "modèle non pris en charge", "aucune barrette"].iter().any(|a| e.contains(a)) }
+
 impl App {
     fn new(path: PathBuf) -> Self {
         let config: Config = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        let errors: Errors = Default::default();
-        let (mut elements, mut workers) = (vec![], vec![]);
+        let app = App {
+            elements: Default::default(), taken: Default::default(), bridge: Default::default(), scanning: Default::default(), stopped: AtomicBool::new(false),
+            workers: Default::default(), config: Mutex::new(config), errors: Default::default(), path,
+        };
         fn boxed<D: Driver + 'static>(r: Res<D>) -> Res<Box<dyn Driver>> { r.map(|d| Box::new(d) as Box<dyn Driver>) }
-        let found = [
+        for (name, r) in [
             ("MSI B550-A PRO", boxed(devices::Msi::new())),
             ("RTX 3060", boxed(bus::Gpu::new())),
             ("RAM Corsair", boxed(bus::Ram::new())),
-            ("Lighting Node PRO", boxed(devices::Corsair::new())),
             ("Apex Pro TKL", boxed(devices::Apex::new())),
-            ("G502 HERO", boxed(devices::Logitech::new())),
-        ];
-        for (name, r) in found {
+        ] {
             match r {
                 Ok(d) => {
-                    let els = d.elements();
-                    let ids = els.iter().map(|e| e.id.clone()).collect();
-                    elements.extend(els);
-                    let (tx, rx) = channel();
-                    let e = errors.clone();
-                    let join = std::thread::spawn(move || work(d, name.into(), rx, e));
-                    workers.push(Worker { tx, ids, join });
+                    let mut t = app.taken.lock().unwrap();
+                    t.gpu |= name == "RTX 3060";
+                    t.ram |= name == "RAM Corsair";
+                    drop(t);
+                    app.add(d);
                 }
-                Err(e) => { errors.lock().unwrap().insert(name.into(), e); }
+                // Un modele absent n'est pas une panne.
+                Err(e) => if !absent(&e) { app.errors.lock().unwrap().insert(name.into(), e); },
             }
         }
-        App { elements, workers: Mutex::new(workers), config: Mutex::new(config), errors, path }
+        for d in devices::Corsair::all() { app.add(Box::new(d)); }
+        for d in devices::Logitech::all() { app.add(Box::new(d)); }
+        app
+    }
+    /// Ajoute un appareil et son thread ; ignore ce qui est deja connu.
+    fn add(&self, d: Box<dyn Driver>) -> bool {
+        let els = d.elements();
+        let mut workers = self.workers.lock().unwrap();
+        let mut known = self.elements.lock().unwrap();
+        if self.stopped.load(Ordering::SeqCst) || els.is_empty() || els.iter().any(|e| known.iter().any(|k| k.id == e.id)) { return false; }
+        if let Some(u) = d.usb() { self.taken.lock().unwrap().hid.push(u); }
+        let ids: Vec<String> = els.iter().map(|e| e.id.clone()).collect();
+        let twins = known.iter().filter(|k| k.device == els[0].device).count();
+        let name = if twins == 0 { els[0].device.clone() } else { format!("{} ({})", els[0].device, twins + 1) };
+        known.extend(els);
+        let (tx, rx) = channel();
+        let e = self.errors.clone();
+        let join = std::thread::spawn(move || work(d, name, rx, e));
+        workers.push(Worker { tx, ids, join });
+        true
+    }
+    /// Cherche les appareils des voies universelles. Lecture seule : aucun eclairage n'est modifie.
+    fn scan(&self) {
+        let _one = self.scanning.lock().unwrap();
+        let mut found = false;
+        let lamps = universal::lamp_arrays(&self.taken.lock().unwrap());
+        for d in lamps { found |= self.add(Box::new(d)); }
+        let r = universal::OpenRgb::all(universal::OpenRgb::LOCAL);
+        let status = match r {
+            Ok(v) => {
+                let n = v.len();
+                for d in v {
+                    if !d.is_taken(&self.taken.lock().unwrap()) { found |= self.add(Box::new(d)); }
+                }
+                format!("connecté, {n} appareil{} reconnu{0}.", if n > 1 { "s" } else { "" })
+            }
+            Err(e) if e.contains("introuvable") => String::new(),
+            Err(e) => e,
+        };
+        *self.bridge.lock().unwrap() = status;
+        if found { self.push(); }
     }
     fn push(&self) {
         let c = self.config.lock().unwrap();
@@ -123,6 +169,7 @@ impl App {
         std::fs::write(&tmp, b).and_then(|_| std::fs::rename(&tmp, &self.path)).map_err(|e| e.to_string())
     }
     fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
         for w in self.workers.lock().unwrap().drain(..) {
             let _ = w.tx.send(Msg::Quit);
             let _ = w.join.join();
@@ -138,15 +185,27 @@ fn autostart() -> bool {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Snapshot { elements: Vec<ElementInfo>, config: Config, autostart: bool, admin: bool, errors: BTreeMap<String, String> }
+struct Snapshot { bridge: String, elements: Vec<ElementInfo>, config: Config, autostart: bool, admin: bool, errors: BTreeMap<String, String> }
 
 #[tauri::command]
 fn snapshot(app: State<App>) -> Snapshot {
-    Snapshot { elements: app.elements.clone(), config: app.config.lock().unwrap().clone(), autostart: autostart(), admin: bus::is_admin(), errors: app.errors.lock().unwrap().clone() }
+    Snapshot { bridge: app.bridge.lock().unwrap().clone(), elements: app.elements.lock().unwrap().clone(), config: app.config.lock().unwrap().clone(), autostart: autostart(), admin: bus::is_admin(), errors: app.errors.lock().unwrap().clone() }
 }
 
 #[tauri::command]
 fn errors(app: State<App>) -> BTreeMap<String, String> { app.errors.lock().unwrap().clone() }
+
+/// Nombre d'elements connus : l'interface se recharge quand il change.
+#[tauri::command]
+fn count(app: State<App>) -> usize { app.elements.lock().unwrap().len() }
+
+#[tauri::command]
+async fn rescan(handle: AppHandle) -> Res<usize> {
+    let app = handle.state::<App>();
+    app.scan();
+    let n = app.elements.lock().unwrap().len();
+    Ok(n)
+}
 
 #[tauri::command]
 fn update(app: State<App>, config: Config, save: bool) -> Res<()> {
@@ -155,7 +214,7 @@ fn update(app: State<App>, config: Config, save: bool) -> Res<()> {
         c.power = config.power;
         c.corsair_leds = config.corsair_leds.clamp(1, 204);
         for (k, v) in config.looks {
-            if app.elements.iter().any(|e| e.id == k) { c.looks.insert(k, v.sane()); }
+            if app.elements.lock().unwrap().iter().any(|e| e.id == k) { c.looks.insert(k, v.sane()); }
         }
     }
     app.push();
@@ -212,12 +271,18 @@ fn main() {
     if let Some(pid) = args.iter().position(|a| a == "--after").and_then(|i| args.get(i + 1)?.parse().ok()) { bus::wait_for(pid); }
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
-        .invoke_handler(tauri::generate_handler![snapshot, errors, update, set_autostart, elevate, ready])
+        .invoke_handler(tauri::generate_handler![snapshot, errors, count, rescan, update, set_autostart, elevate, ready])
         .setup(|app| {
             let path = app.path().app_config_dir()?.join("config.json");
             let state = App::new(path);
             state.push();
             app.manage(state);
+            // OpenRGB peut demarrer apres nous : quelques essais, puis plus aucun reveil.
+            let h = app.handle().clone();
+            std::thread::spawn(move || for wait in [0, 10, 20, 60] {
+                std::thread::sleep(Duration::from_secs(wait));
+                h.state::<App>().scan();
+            });
             let open = MenuItem::with_id(app, "open", "Ouvrir Filament", true, None::<&str>)?;
             let power = MenuItem::with_id(app, "power", "Allumer ou éteindre", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quitter", true, None::<&str>)?;

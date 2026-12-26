@@ -40,6 +40,7 @@ small{display:block;color:var(--dim);font-size:12px;margin-top:3px}
 .line{display:flex;align-items:center;justify-content:space-between;gap:16px}
 .line+.line{margin-top:18px}
 .line input{width:72px;height:34px;padding:0 10px;border-radius:var(--r);border:1px solid var(--line);background:var(--bg);text-align:right}
+#rescan{width:100%;justify-content:center;margin-top:18px;background:var(--raise)}
 .notes{margin-top:18px;padding-top:14px;border-top:1px solid var(--line);color:var(--dim);font-size:12.5px;line-height:1.5}
 .notes p+p{margin-top:8px}
 .notes b{color:var(--text);font-weight:500}
@@ -68,12 +69,19 @@ canvas{position:absolute;pointer-events:none}
 #rack.many{inset:0 24px;gap:14px}
 .many .row{gap:2px}
 .many .tube{width:min(78px,calc((100vw - 140px)/var(--n)))}
+/* Au-dela de 14 : les tubes se partagent toute la largeur, les noms longs sont abreges. */
+#rack.dense{gap:8px}
+.dense .group{flex:var(--k) 1 0;min-width:0;max-width:calc(78px*var(--k))}
+.dense .tube{flex:1 1 0;width:auto;min-width:0}
+.dense .tube span{left:1px;right:1px;font-size:11px;overflow:hidden;text-overflow:ellipsis}
+.dense .dev{font-size:11px;line-height:1.2;white-space:normal;overflow:hidden;overflow-wrap:anywhere;max-height:56px}
 #hint{position:absolute;left:0;right:0;top:42%;width:max-content;margin:auto;padding:16px 26px;border-radius:16px;background:var(--panel);border:1px solid var(--line);text-align:center;font-size:16px;line-height:1.6;pointer-events:none;transition:opacity 260ms ease}
 
 .desk{position:relative;z-index:2;margin:0 14px 14px;padding:20px 22px;border-radius:20px;background:color-mix(in srgb,var(--panel) 90%,transparent);border:1px solid var(--line);display:grid;grid-template-columns:230px minmax(0,1fr);gap:30px;height:232px}
 .who{display:flex;flex-direction:column;justify-content:space-between}
 .who h1{font-size:30px;line-height:1.1;font-stretch:80%;font-weight:600}
-.who p{color:var(--dim);margin-top:5px}
+.who p{color:var(--dim);margin-top:5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.who>*{min-width:0}
 .swap{transition:opacity 160ms ease,filter 160ms ease,transform 200ms var(--out)}
 .swap.out{opacity:0;filter:blur(3px);transform:translateY(5px);transition-duration:70ms}
 .manage{font-size:15px}
