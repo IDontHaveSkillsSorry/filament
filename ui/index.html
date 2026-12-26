@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Filament</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="bar" data-tauri-drag-region>
+  <span class="brand" data-tauri-drag-region>Filament</span>
+  <div class="menu-wrap">
+    <button class="btn" id="scenes-btn" aria-haspopup="true" aria-expanded="false" aria-controls="scenes">Ambiances <span class="ic chev" aria-hidden="true">&#xE70D;</span></button>
+    <div class="pop" id="scenes" hidden></div>
+  </div>
+  <div class="grow" data-tauri-drag-region></div>
+  <button class="btn" id="power" aria-pressed="true"><span class="ic" aria-hidden="true">&#xE7E8;</span><span id="power-label">Tout éteindre</span></button>
+  <div class="menu-wrap">
+    <button class="btn square" id="settings-btn" aria-label="Réglages" aria-haspopup="true" aria-expanded="false" aria-controls="settings"><span class="ic" aria-hidden="true">&#xE713;</span></button>
+    <div class="pop right" id="settings" hidden>
+      <label class="line"><span>Lancer avec Windows<small>Sans ouvrir la fenêtre</small></span><button class="switch" id="autostart" role="switch" aria-checked="false" aria-label="Lancer avec Windows"><i></i></button></label>
+      <label class="line" for="leds"><span>LED par canal Corsair<small>À ajuster si l'effet est coupé ou décalé</small></span><input id="leds" type="number" min="1" max="204" step="1"></label>
+      <div class="notes" id="notes"></div>
+    </div>
+  </div>
+  <div class="win">
+    <button id="min" aria-label="Réduire"><span class="ic" aria-hidden="true">&#xE921;</span></button>
+    <button id="close" aria-label="Fermer la fenêtre"><span class="ic" aria-hidden="true">&#xE8BB;</span></button>
+  </div>
+</header>
+
+<main id="stage">
+  <canvas id="glow" aria-hidden="true"></canvas>
+  <canvas id="tubes" aria-hidden="true"></canvas>
+  <div id="rack"></div>
+  <p id="hint" hidden>Choisissez un tube, puis allumez-le.<br>Tant qu'il est éteint, Filament n'envoie rien à cet élément.</p>
+</main>
+
+<section class="desk" aria-label="Réglages de l'élément">
+  <div class="who">
+    <div class="swap" id="who-text"><h1 id="name"></h1><p id="device"></p></div>
+    <label class="line manage"><span id="manage-label">Piloté par Filament</span><button class="switch big" id="manage" role="switch" aria-checked="false" aria-labelledby="manage-label"><i></i></button></label>
+    <div class="seg" id="scope" role="group" aria-label="Portée des réglages"><b class="mark"></b><button data-v="one" aria-pressed="true">Cet élément</button><button data-v="all" aria-pressed="false">Tous les pilotés</button></div>
+  </div>
+  <div class="controls" id="controls">
+    <div class="color">
+      <div class="sv" id="sv" role="slider" tabindex="0" aria-label="Saturation et luminosité de la couleur" aria-valuemin="0" aria-valuemax="100"><i></i></div>
+      <div class="hue" id="hue" role="slider" tabindex="0" aria-label="Teinte" aria-valuemin="0" aria-valuemax="360"><i></i></div>
+      <div class="wells">
+        <button class="well" id="w1" aria-pressed="true" aria-label="Première couleur"></button>
+        <button class="well" id="w2" aria-pressed="false" aria-label="Deuxième couleur"></button>
+        <input id="hex" aria-label="Code couleur" maxlength="7" spellcheck="false" autocomplete="off">
+      </div>
+    </div>
+    <div class="motion">
+      <div class="fx" id="fx" role="group" aria-label="Effet"></div>
+      <div class="sliders">
+        <label for="bri">Luminosité<output id="bri-o"></output></label><input type="range" id="bri" min="0" max="100">
+        <label for="spd" id="spd-l">Vitesse<output id="spd-o"></output></label><input type="range" id="spd" min="0" max="100">
+      </div>
+    </div>
+  </div>
+</section>
+<div id="toast" role="status" aria-live="polite"></div>
+<script src="app.js"></script>
+</body>
+</html>

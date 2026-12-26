@@ -1,0 +1,6 @@
+/target/
+/gen/
+/.claude/
+*.exe
+/docs/partage.html
+__pycache__/

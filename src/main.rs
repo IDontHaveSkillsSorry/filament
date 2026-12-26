@@ -1,0 +1,251 @@
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+mod bus;
+mod devices;
+mod model;
+
+use devices::{Driver, Res};
+use model::*;
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager, RunEvent, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+
+enum Msg { Apply(Vec<Option<Look>>, u8), Quit }
+type Errors = Arc<Mutex<BTreeMap<String, String>>>;
+
+struct Worker { tx: Sender<Msg>, ids: Vec<String>, join: JoinHandle<()> }
+
+struct App {
+    elements: Vec<ElementInfo>,
+    workers: Mutex<Vec<Worker>>,
+    config: Mutex<Config>,
+    errors: Errors,
+    path: PathBuf,
+}
+
+fn work(mut d: Box<dyn Driver>, name: String, rx: Receiver<Msg>, errors: Errors) {
+    let start = Instant::now();
+    let mut state: Option<(Vec<Option<Look>>, u8)> = None;
+    let mut wait: Option<Duration> = None;
+    let mut broken = false;
+    loop {
+        let before = SystemTime::now();
+        // Rien a gerer : le thread dort sans jamais se reveiller.
+        let msg = match wait {
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some(w) => rx.recv_timeout(w),
+        };
+        let mut fresh = false;
+        match msg {
+            Ok(Msg::Quit) | Err(RecvTimeoutError::Disconnected) => { d.release(); return; }
+            Ok(Msg::Apply(l, n)) => {
+                state = Some((l, n));
+                std::thread::sleep(d.debounce());
+                while let Ok(m) = rx.try_recv() {
+                    match m { Msg::Apply(l, n) => state = Some((l, n)), Msg::Quit => { d.release(); return; } }
+                }
+                fresh = true;
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                // Un ecart anormal signale une sortie de veille.
+                let slept = before.elapsed().unwrap_or_default() > wait.unwrap_or_default() + Duration::from_secs(10);
+                broken |= slept;
+            }
+        }
+        let Some((looks, leds)) = &state else { continue };
+        let managed = looks.iter().any(Option::is_some);
+        let run = |d: &mut Box<dyn Driver>| -> Res<Duration> {
+            if broken { d.reconnect()?; }
+            if fresh || broken { d.apply(looks, *leds)?; }
+            d.tick(start.elapsed().as_secs_f32())
+        };
+        match run(&mut d) {
+            Ok(next) => {
+                if fresh || broken { errors.lock().unwrap().remove(&name); }
+                broken = false;
+                wait = managed.then_some(next);
+            }
+            Err(e) => {
+                errors.lock().unwrap().insert(name.clone(), e);
+                broken = true;
+                wait = managed.then_some(Duration::from_secs(3));
+            }
+        }
+    }
+}
+
+impl App {
+    fn new(path: PathBuf) -> Self {
+        let config: Config = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let errors: Errors = Default::default();
+        let (mut elements, mut workers) = (vec![], vec![]);
+        fn boxed<D: Driver + 'static>(r: Res<D>) -> Res<Box<dyn Driver>> { r.map(|d| Box::new(d) as Box<dyn Driver>) }
+        let found = [
+            ("MSI B550-A PRO", boxed(devices::Msi::new())),
+            ("RTX 3060", boxed(bus::Gpu::new())),
+            ("RAM Corsair", boxed(bus::Ram::new())),
+            ("Lighting Node PRO", boxed(devices::Corsair::new())),
+            ("Apex Pro TKL", boxed(devices::Apex::new())),
+            ("G502 HERO", boxed(devices::Logitech::new())),
+        ];
+        for (name, r) in found {
+            match r {
+                Ok(d) => {
+                    let els = d.elements();
+                    let ids = els.iter().map(|e| e.id.clone()).collect();
+                    elements.extend(els);
+                    let (tx, rx) = channel();
+                    let e = errors.clone();
+                    let join = std::thread::spawn(move || work(d, name.into(), rx, e));
+                    workers.push(Worker { tx, ids, join });
+                }
+                Err(e) => { errors.lock().unwrap().insert(name.into(), e); }
+            }
+        }
+        App { elements, workers: Mutex::new(workers), config: Mutex::new(config), errors, path }
+    }
+    fn push(&self) {
+        let c = self.config.lock().unwrap();
+        for w in self.workers.lock().unwrap().iter() {
+            let _ = w.tx.send(Msg::Apply(w.ids.iter().map(|i| c.effective(i)).collect(), c.corsair_leds));
+        }
+    }
+    fn save(&self) -> Res<()> {
+        let b = serde_json::to_vec_pretty(&*self.config.lock().unwrap()).map_err(|e| e.to_string())?;
+        if let Some(p) = self.path.parent() { std::fs::create_dir_all(p).map_err(|e| e.to_string())?; }
+        let tmp = self.path.with_extension("tmp");
+        std::fs::write(&tmp, b).and_then(|_| std::fs::rename(&tmp, &self.path)).map_err(|e| e.to_string())
+    }
+    fn stop(&self) {
+        for w in self.workers.lock().unwrap().drain(..) {
+            let _ = w.tx.send(Msg::Quit);
+            let _ = w.join.join();
+        }
+    }
+}
+
+const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+fn autostart() -> bool {
+    winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).open_subkey(RUN)
+        .and_then(|k| k.get_value::<String, _>("Filament")).is_ok()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Snapshot { elements: Vec<ElementInfo>, config: Config, autostart: bool, admin: bool, errors: BTreeMap<String, String> }
+
+#[tauri::command]
+fn snapshot(app: State<App>) -> Snapshot {
+    Snapshot { elements: app.elements.clone(), config: app.config.lock().unwrap().clone(), autostart: autostart(), admin: bus::is_admin(), errors: app.errors.lock().unwrap().clone() }
+}
+
+#[tauri::command]
+fn errors(app: State<App>) -> BTreeMap<String, String> { app.errors.lock().unwrap().clone() }
+
+#[tauri::command]
+fn update(app: State<App>, config: Config, save: bool) -> Res<()> {
+    {
+        let mut c = app.config.lock().unwrap();
+        c.power = config.power;
+        c.corsair_leds = config.corsair_leds.clamp(1, 204);
+        for (k, v) in config.looks {
+            if app.elements.iter().any(|e| e.id == k) { c.looks.insert(k, v.sane()); }
+        }
+    }
+    app.push();
+    if save { app.save()?; }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_autostart(on: bool) -> Res<()> {
+    let (k, _) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).create_subkey(RUN).map_err(|e| e.to_string())?;
+    if on {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        k.set_value("Filament", &format!("\"{}\" --hidden", exe.display())).map_err(|e| e.to_string())
+    } else if autostart() {
+        k.delete_value("Filament").map_err(|e| e.to_string())
+    } else { Ok(()) }
+}
+
+#[tauri::command]
+async fn elevate(handle: AppHandle) -> Res<()> {
+    bus::relaunch_as_admin()?;
+    handle.state::<App>().stop();
+    handle.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
+fn ready(window: WebviewWindow) { let _ = window.show(); let _ = window.set_focus(); }
+
+fn show(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        return;
+    }
+    let app = app.clone();
+    // La creation depuis un gestionnaire d'evenement bloquerait la boucle Windows.
+    std::thread::spawn(move || {
+        let _ = WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("index.html".into()))
+            .title("Filament")
+            .inner_size(1120.0, 740.0)
+            .min_inner_size(960.0, 660.0)
+            .decorations(false)
+            .center()
+            .background_color(tauri::window::Color(16, 19, 20, 255))
+            .visible(false)
+            .build();
+    });
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pid) = args.iter().position(|a| a == "--after").and_then(|i| args.get(i + 1)?.parse().ok()) { bus::wait_for(pid); }
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
+        .invoke_handler(tauri::generate_handler![snapshot, errors, update, set_autostart, elevate, ready])
+        .setup(|app| {
+            let path = app.path().app_config_dir()?.join("config.json");
+            let state = App::new(path);
+            state.push();
+            app.manage(state);
+            let open = MenuItem::with_id(app, "open", "Ouvrir Filament", true, None::<&str>)?;
+            let power = MenuItem::with_id(app, "power", "Allumer ou éteindre", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Quitter", true, None::<&str>)?;
+            TrayIconBuilder::new()
+                .icon(app.default_window_icon().ok_or("icone absente")?.clone())
+                .tooltip("Filament")
+                .menu(&Menu::with_items(app, &[&open, &power, &quit])?)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, e| match e.id.as_ref() {
+                    "open" => show(app),
+                    "power" => {
+                        let s = app.state::<App>();
+                        { let mut c = s.config.lock().unwrap(); c.power = !c.power; }
+                        s.push();
+                        let _ = s.save();
+                    }
+                    "quit" => { app.state::<App>().stop(); app.exit(0); }
+                    _ => {}
+                })
+                .on_tray_icon_event(|t, e| {
+                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e { show(t.app_handle()); }
+                })
+                .build(app)?;
+            if !std::env::args().any(|a| a == "--hidden") { show(app.handle()); }
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("demarrage impossible");
+    // Fermer la fenetre detruit l'interface ; le moteur reste dans la zone de notification.
+    app.run(|_, e| if let RunEvent::ExitRequested { code: None, api, .. } = e { api.prevent_exit(); });
+}
