@@ -19,6 +19,7 @@
     <button class="btn square" id="settings-btn" aria-label="Réglages" aria-haspopup="true" aria-expanded="false" aria-controls="settings"><span class="ic" aria-hidden="true">&#xE713;</span></button>
     <div class="pop right" id="settings" hidden>
       <label class="line"><span>Lancer avec Windows<small>Sans ouvrir la fenêtre</small></span><button class="switch" id="autostart" role="switch" aria-checked="false" aria-label="Lancer avec Windows"><i></i></button></label>
+      <label class="line"><span>Toujours en administrateur<small>Nécessaire pour la RAM, Windows demande votre accord</small></span><button class="switch" id="admin-start" role="switch" aria-checked="false" aria-label="Toujours en administrateur"><i></i></button></label>
       <label class="line" for="leds"><span>LED par canal Corsair<small>À ajuster si l'effet est coupé ou décalé</small></span><input id="leds" type="number" min="1" max="204" step="1"></label>
       <label class="line"><span>Reconnaître plus de matériel<small>Démarre OpenRGB en arrière-plan</small></span><button class="switch" id="openrgb" role="switch" aria-checked="false" aria-label="Reconnaître plus de matériel"><i></i></button></label>
       <button class="btn solid" id="rescan">Rechercher des appareils</button>
@@ -63,6 +64,12 @@
     </div>
   </div>
 </section>
+<dialog id="consent" aria-labelledby="consent-title">
+  <h2 id="consent-title">Toujours lancer en administrateur ?</h2>
+  <p>Windows réserve l'accès à la RAM aux administrateurs. Sans ces droits, elle ne reprend pas sa couleur au démarrage du PC.</p>
+  <p>Windows vous demandera votre accord une fois. Filament sera copié dans Program Files. Vous pourrez revenir en arrière dans les réglages.</p>
+  <div class="row"><button class="btn" id="consent-no">Non merci</button><button class="btn solid" id="consent-yes">Autoriser</button></div>
+</dialog>
 <div id="toast" role="status" aria-live="polite"></div>
 <script src="app.js"></script>
 </body>

@@ -17,7 +17,7 @@ function demo() {
   const E = [['msi-board', 'MSI B550-A PRO', 'Carte', m], ['msi-jrgb', 'MSI B550-A PRO', 'JRGB', m], ['msi-rb1', 'MSI B550-A PRO', 'ARGB 1', m], ['msi-rb2', 'MSI B550-A PRO', 'ARGB 2', m],
     ['gpu', 'RTX 3060', 'GPU', ['static', 'breathing', 'rainbow', 'blink', 'off']], ...[1, 2, 3, 4].map(i => ['ram-' + i, 'Vengeance RGB PRO', 'RAM ' + i, all]),
     ['corsair-1', 'Lighting Node PRO', 'Canal 1', all], ['corsair-2', 'Lighting Node PRO', 'Canal 2', all], ['apex', 'Apex Pro TKL', 'Clavier', all], ['g502-0', 'G502 HERO', 'DPI', ['static', 'breathing', 'cycle', 'off']], ['g502-1', 'G502 HERO', 'Logo', ['static', 'breathing', 'cycle', 'off']]];
-  return { elements: E.map(([id, device, name, effects]) => ({ id, device, name, effects })), config: { looks: {}, corsairLeds: 60, power: true }, autostart: false, admin: false, bridge: '', openrgbInstalled: false, errors: { 'RAM Corsair': 'nécessite de lancer Filament en administrateur.' } };
+  return { elements: E.map(([id, device, name, effects]) => ({ id, device, name, effects })), config: { looks: {}, corsairLeds: 60, power: true }, autostart: false, admin: false, adminStart: false, bridge: '', openrgbInstalled: false, errors: { 'RAM Corsair': 'nécessite de lancer Filament en administrateur.' } };
 }
 const call = (c, a) => T ? T.core.invoke(c, a) : Promise.resolve(c === 'snapshot' ? demo() : c === 'errors' ? {} : c === 'count' || c === 'rescan' ? els.length : null);
 
@@ -47,7 +47,7 @@ function sample(l, c1, c2, x, t) {
 }
 
 // ---------- etat
-let els = [], cfg, sel = 0, all = false, well = 'color', hsv = [20, 1, 1], preview = null, errs = {}, admin = false, bridge = '', orgb = false;
+let els = [], cfg, sel = 0, all = false, well = 'color', hsv = [20, 1, 1], preview = null, errs = {}, admin = false, adminStart = false, bridge = '', orgb = false;
 const look = i => cfg.looks[els[i].id];
 const targets = () => all ? els.map((_, i) => i).filter(i => look(i).managed) : [sel];
 const active = () => all ? targets().length > 0 : look(sel).managed;
@@ -206,11 +206,12 @@ function paint() {
   $('power').setAttribute('aria-pressed', cfg.power); $('power-label').textContent = cfg.power ? 'Tout éteindre' : 'Tout rallumer';
   $('hint').hidden = els.some((_, i) => look(i).managed);
 }
+const needsAdmin = () => /administrateur/.test(errs['RAM Corsair'] || '');
 function notes() {
   const n = $('notes'); n.replaceChildren();
   const add = (b, t, bad) => { const p = document.createElement('p'), s = document.createElement('b'); s.textContent = b; if (bad) p.className = 'bad'; p.append(s, ' ' + t); n.append(p); };
   for (const [k, v] of Object.entries(errs)) add(k, v, true);
-  if (!admin && /administrateur/.test(errs['RAM Corsair'] || '')) {
+  if (!admin && needsAdmin()) {
     const b = document.createElement('button'); b.className = 'btn solid'; b.textContent = 'Relancer en administrateur';
     b.onclick = () => call('elevate').catch(e => toast('Relance impossible : ' + e)); n.append(b);
   }
@@ -260,6 +261,18 @@ $('scope').onclick = e => { const v = e.target.dataset.v; if (v) { all = v === '
 $('power').onclick = () => { cfg.power = !cfg.power; push(true); paint(); };
 $('leds').onchange = e => { cfg.corsairLeds = Math.max(1, Math.min(204, Math.round(+e.target.value) || 60)); e.target.value = cfg.corsairLeds; push(true); };
 $('autostart').onclick = e => { const b = e.currentTarget, on = b.getAttribute('aria-checked') !== 'true'; call('set_autostart', { on }).then(() => b.setAttribute('aria-checked', on)).catch(x => toast('Démarrage automatique impossible : ' + x)); };
+async function setAdminStart(on) {
+  const b = $('admin-start'); b.disabled = $('consent-yes').disabled = true;
+  try {
+    if (await call('set_admin_start', { on })) return true;
+    adminStart = on; b.setAttribute('aria-checked', on);
+  } catch (x) { toast('Réglage impossible : ' + x); }
+  b.disabled = $('consent-yes').disabled = false;
+}
+$('admin-start').onclick = () => setAdminStart(!adminStart);
+$('consent-yes').onclick = async () => { await call('admin_asked'); await setAdminStart(true); $('consent').close(); };
+$('consent-no').onclick = () => $('consent').close();
+$('consent').onclose = () => call('admin_asked');
 $('openrgb').onclick = async e => {
   const b = e.currentTarget, on = !cfg.openrgb;
   const s = await call('snapshot'); orgb = s.openrgbInstalled; bridge = s.bridge;
@@ -290,11 +303,11 @@ document.addEventListener('contextmenu', e => e.preventDefault());
 
 async function start() {
   const s = await call('snapshot');
-  els = s.elements; cfg = s.config; errs = s.errors; admin = s.admin; bridge = s.bridge; orgb = s.openrgbInstalled;
+  els = s.elements; cfg = s.config; errs = s.errors; admin = s.admin; adminStart = s.adminStart; bridge = s.bridge; orgb = s.openrgbInstalled;
   // Couleurs de depart variees : chaque tube s'allume deja avec un caractere propre.
   const first = SCENES.flatMap(x => x[1].slice(0, 2)).map(rgb);
   els.forEach((e, i) => { cfg.looks[e.id] ??= { managed: false, color: first[i % first.length], color2: first[(i + 3) % first.length], effect: 'static', brightness: 80, speed: 40 }; });
-  $('leds').value = cfg.corsairLeds; $('autostart').setAttribute('aria-checked', s.autostart);
+  $('leds').value = cfg.corsairLeds; $('autostart').setAttribute('aria-checked', s.autostart); $('admin-start').setAttribute('aria-checked', adminStart);
   if (els.length) {
     sel = Math.max(0, els.findIndex((_, i) => look(i).managed));
     build(); names(); syncColor(); measure(); paint();
@@ -302,8 +315,9 @@ async function start() {
     requestAnimationFrame(frame);
   } else { $('hint').hidden = false; $('hint').textContent = 'Aucun appareil RGB détecté. Ouvrez les réglages pour voir le détail.'; $('controls').inert = true; $('manage').inert = true; }
   await call('ready');
+  if (!admin && !adminStart && !cfg.adminAsked && needsAdmin()) $('consent').showModal();
   setInterval(async () => {
-    if (document.hidden) return;
+    if (document.hidden || $('consent').open) return;
     // Un appareil vient d'apparaitre : l'interface se reconstruit, sauf pendant un geste ou un menu ouvert.
     if (!held && $('settings').hidden && $('scenes').hidden && await call('count') !== els.length) return location.reload();
     const n = await call('errors'), k = Object.keys(n).find(x => n[x] !== errs[x]);
