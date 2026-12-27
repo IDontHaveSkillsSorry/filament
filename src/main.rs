@@ -1,4 +1,5 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
+mod admin;
 mod bus;
 mod devices;
 mod model;
@@ -30,6 +31,7 @@ struct App {
     openrgb: Mutex<universal::Bridge>,
     scanning: Mutex<()>,
     stopped: AtomicBool,
+    admin_start: AtomicBool,
     workers: Mutex<Vec<Worker>>,
     config: Mutex<Config>,
     errors: Errors,
@@ -94,6 +96,7 @@ impl App {
         let config: Config = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let app = App {
             elements: Default::default(), taken: Default::default(), bridge: Default::default(), openrgb: Default::default(), scanning: Default::default(), stopped: AtomicBool::new(false),
+            admin_start: AtomicBool::new(admin::registered()),
             workers: Default::default(), config: Mutex::new(config), errors: Default::default(), path,
         };
         fn boxed<D: Driver + 'static>(r: Res<D>) -> Res<Box<dyn Driver>> { r.map(|d| Box::new(d) as Box<dyn Driver>) }
@@ -224,11 +227,11 @@ fn autostart() -> bool {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Snapshot { bridge: String, openrgb_installed: bool, elements: Vec<ElementInfo>, config: Config, autostart: bool, admin: bool, errors: BTreeMap<String, String> }
+struct Snapshot { bridge: String, openrgb_installed: bool, elements: Vec<ElementInfo>, config: Config, autostart: bool, admin: bool, admin_start: bool, errors: BTreeMap<String, String> }
 
 #[tauri::command]
 fn snapshot(app: State<App>) -> Snapshot {
-    Snapshot { bridge: app.bridge.lock().unwrap().clone(), openrgb_installed: universal::installed().is_some(), elements: app.elements.lock().unwrap().clone(), config: app.config.lock().unwrap().clone(), autostart: autostart(), admin: bus::is_admin(), errors: app.errors.lock().unwrap().clone() }
+    Snapshot { bridge: app.bridge.lock().unwrap().clone(), openrgb_installed: universal::installed().is_some(), elements: app.elements.lock().unwrap().clone(), config: app.config.lock().unwrap().clone(), autostart: autostart(), admin: bus::is_admin(), admin_start: app.admin_start.load(Ordering::SeqCst), errors: app.errors.lock().unwrap().clone() }
 }
 
 #[tauri::command]
@@ -276,10 +279,13 @@ fn update(app: State<App>, config: Config, save: bool) -> Res<()> {
 }
 
 #[tauri::command]
-fn set_autostart(on: bool) -> Res<()> {
+fn set_autostart(app: State<App>, on: bool) -> Res<()> { write_autostart(on, app.admin_start.load(Ordering::SeqCst)) }
+
+/// En mode administrateur, Windows lance la copie de Program Files, qui passe la main a la tache.
+fn write_autostart(on: bool, admin_start: bool) -> Res<()> {
     let (k, _) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).create_subkey(RUN).map_err(|e| e.to_string())?;
     if on {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe = if admin_start { admin::installed_exe()? } else { std::env::current_exe().map_err(|e| e.to_string())? };
         k.set_value("Filament", &format!("\"{}\" --hidden", exe.display())).map_err(|e| e.to_string())
     } else if autostart() {
         k.delete_value("Filament").map_err(|e| e.to_string())
@@ -292,6 +298,27 @@ async fn elevate(handle: AppHandle) -> Res<()> {
     handle.state::<App>().stop();
     handle.exit(0);
     Ok(())
+}
+
+/// Toujours demarrer en administrateur. Vrai si Filament redemarre pour l'appliquer.
+#[tauri::command]
+async fn set_admin_start(handle: AppHandle, on: bool) -> Res<bool> {
+    admin::set(on)?;
+    let app = handle.state::<App>();
+    app.admin_start.store(on, Ordering::SeqCst);
+    if on && autostart() { write_autostart(true, true)?; }
+    if !on || bus::is_admin() { return Ok(false); }
+    admin::restart(&admin::installed_exe()?, &[])?;
+    app.stop();
+    handle.exit(0);
+    Ok(true)
+}
+
+/// L'utilisateur a repondu a la proposition : elle ne reviendra pas.
+#[tauri::command]
+fn admin_asked(app: State<App>) -> Res<()> {
+    app.config.lock().unwrap().admin_asked = true;
+    app.save()
 }
 
 #[tauri::command]
@@ -321,10 +348,22 @@ fn show(app: &AppHandle) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(code) = admin::helper(&args) { std::process::exit(code); }
     if let Some(pid) = args.iter().position(|a| a == "--after").and_then(|i| args.get(i + 1)?.parse().ok()) { bus::wait_for(pid); }
+    if admin::hand_over(&args) { return; }
+    admin::remember();
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
-        .invoke_handler(tauri::generate_handler![snapshot, errors, count, rescan, set_openrgb, get_openrgb, update, set_autostart, elevate, ready])
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            if !admin::replaced() { return show(app); }
+            // Nouvelle version posee : elle prend le relais.
+            let app = app.clone();
+            std::thread::spawn(move || {
+                if admin::installed_exe().and_then(|e| admin::restart(&e, &["--task"])).is_err() { return show(&app); }
+                app.state::<App>().stop();
+                app.exit(0);
+            });
+        }))
+        .invoke_handler(tauri::generate_handler![snapshot, errors, count, rescan, set_openrgb, get_openrgb, update, set_autostart, set_admin_start, admin_asked, elevate, ready])
         .setup(|app| {
             let path = app.path().app_config_dir()?.join("config.json");
             let state = App::new(path);

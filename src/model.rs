@@ -57,10 +57,12 @@ pub struct Config {
     pub power: bool,
     /// Demarrer OpenRGB avec Filament. Faux au depart : OpenRGB contacte tous les appareils qu'il trouve.
     pub openrgb: bool,
+    /// La proposition de demarrer en administrateur a deja ete faite.
+    pub admin_asked: bool,
 }
 
 impl Default for Config {
-    fn default() -> Self { Config { looks: HashMap::new(), corsair_leds: 60, power: true, openrgb: false } }
+    fn default() -> Self { Config { looks: HashMap::new(), corsair_leds: 60, power: true, openrgb: false, admin_asked: false } }
 }
 
 impl Config {

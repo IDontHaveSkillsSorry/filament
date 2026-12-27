@@ -14,12 +14,20 @@ extern "system" {
     fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
     fn ReleaseMutex(h: Handle) -> i32;
     fn CloseHandle(h: Handle) -> i32;
+    fn GetSystemDirectoryW(buf: *mut u16, len: u32) -> u32;
+    fn GetExitCodeProcess(h: Handle, code: *mut u32) -> i32;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
 }
 #[link(name = "shell32")]
 extern "system" {
     fn IsUserAnAdmin() -> i32;
     fn ShellExecuteW(w: Handle, op: *const u16, file: *const u16, args: *const u16, dir: *const u16, show: i32) -> isize;
+    fn ShellExecuteExW(info: *mut ShellInfo) -> i32;
+}
+#[repr(C)]
+struct ShellInfo {
+    size: u32, mask: u32, window: Handle, verb: *const u16, file: *const u16, args: *const u16, dir: *const u16, show: i32,
+    inst: Handle, id_list: Handle, class: *const u16, key: Handle, hotkey: u32, icon: Handle, process: Handle,
 }
 fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
 
@@ -37,6 +45,31 @@ pub fn relaunch_as_admin() -> Res<()> {
     let args = format!("--after {}", std::process::id());
     let r = unsafe { ShellExecuteW(std::ptr::null_mut(), wide("runas").as_ptr(), wide(&exe.to_string_lossy()).as_ptr(), wide(&args).as_ptr(), std::ptr::null(), 1) };
     if r > 32 { Ok(()) } else { Err("autorisation Windows refusée".into()) }
+}
+
+/// Dossier systeme de Windows, sans passer par l'environnement de l'utilisateur.
+pub fn system_dir() -> std::path::PathBuf {
+    let mut b = [0u16; 260];
+    let n = unsafe { GetSystemDirectoryW(b.as_mut_ptr(), b.len() as u32) } as usize;
+    String::from_utf16_lossy(&b[..n.min(b.len())]).into()
+}
+
+/// Lance Filament en administrateur (invite Windows), attend sa fin et rend son code de sortie.
+pub fn run_as_admin(args: &str) -> Res<u32> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let (verb, file, args) = (wide("runas"), wide(&exe.to_string_lossy()), wide(args));
+    unsafe {
+        let mut i: ShellInfo = std::mem::zeroed();
+        i.size = std::mem::size_of::<ShellInfo>() as u32;
+        i.mask = 0x40 | 0x100; // garder le processus, appel synchrone
+        (i.verb, i.file, i.args) = (verb.as_ptr(), file.as_ptr(), args.as_ptr());
+        if ShellExecuteExW(&mut i) == 0 || i.process.is_null() { return Err("autorisation Windows refusée".into()); }
+        let mut code = 1;
+        WaitForSingleObject(i.process, u32::MAX);
+        GetExitCodeProcess(i.process, &mut code);
+        CloseHandle(i.process);
+        Ok(code)
+    }
 }
 
 /// Attend la fin de l'instance precedente apres une relance.
@@ -297,6 +330,11 @@ mod tests {
         assert_eq!(std::mem::size_of::<NvI2c>(), 64);
         assert_eq!(std::mem::offset_of!(NvI2c, data), 32);
         assert_eq!(std::mem::offset_of!(NvI2c, port), 52);
+    }
+    #[test]
+    fn shell_struct_matches_windows_layout() {
+        assert_eq!(std::mem::size_of::<ShellInfo>(), 112);
+        assert_eq!(std::mem::offset_of!(ShellInfo, process), 104);
     }
     #[test]
     fn gpu_never_saves() {

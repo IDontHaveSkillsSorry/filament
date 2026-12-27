@@ -65,13 +65,14 @@ Un appareil manque encore ? Ouvrez une [demande](https://github.com/IDontHaveSki
 ## Installation
 
 1. Téléchargez l'exécutable depuis les [versions publiées](../../releases/latest), placez-le dans un dossier fixe, puis lancez-le. Il n'est pas signé : Windows peut afficher un avertissement.
-2. Pour la RAM, installez PawnIO, puis choisissez **Relancer en administrateur** dans les réglages de Filament.
+2. Pour la RAM, installez PawnIO, puis acceptez **Toujours lancer en administrateur** quand Filament le propose. L'option reste disponible dans les réglages.
 
 Fermez les autres logiciels RGB (SignalRGB, iCUE, MSI Center, G HUB) : ils peuvent reprendre la main sur les mêmes appareils.
 
 ## Limites connues
 
-- L'option « Lancer avec Windows » démarre sans droits administrateur, donc sans la RAM.
+- Pour garder la couleur de la RAM après un redémarrage du PC, activez « Lancer avec Windows » et « Toujours en administrateur ».
+- « Toujours en administrateur » copie Filament dans `Program Files\Filament` et crée deux tâches planifiées. Le désactiver retire les tâches ; la copie peut ensuite être supprimée à la main. Une version portable d'OpenRGB placée à côté de l'ancien exécutable n'est alors plus trouvée : installez OpenRGB dans `Program Files`.
 - Certains anti-triche peuvent refuser les pilotes comme PawnIO. La compatibilité avec Vanguard n'est pas vérifiée.
 - Le contrôle du RGB passe par des protocoles non documentés par les fabricants. Utilisez Filament à vos risques.
 
