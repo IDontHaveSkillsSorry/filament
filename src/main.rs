@@ -220,9 +220,23 @@ impl App {
 }
 
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-fn autostart() -> bool {
-    winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).open_subkey(RUN)
-        .and_then(|k| k.get_value::<String, _>("Filament")).is_ok()
+/// Liste du Gestionnaire des taches : Windows y note les programmes que l'utilisateur a desactives.
+const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+fn user_key() -> winreg::RegKey { winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER) }
+fn autostart() -> bool { starts(&user_key()) }
+
+/// Vrai si Windows lancera vraiment Filament. Un premier octet impair veut dire desactive.
+fn starts(root: &winreg::RegKey) -> bool {
+    let blocked = root.open_subkey(APPROVED).and_then(|k| k.get_raw_value("Filament")).is_ok_and(|v| v.bytes.first().is_some_and(|b| b & 1 == 1));
+    !blocked && root.open_subkey(RUN).and_then(|k| k.get_value::<String, _>("Filament")).is_ok()
+}
+
+/// Inscrit ou retire Filament, et efface un ancien blocage de Windows.
+fn register(root: &winreg::RegKey, command: Option<&str>) -> std::io::Result<()> {
+    let gone = |r: std::io::Result<()>| match r { Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()), r => r };
+    let (k, _) = root.create_subkey(RUN)?;
+    match command { Some(c) => k.set_value("Filament", &c)?, None => gone(k.delete_value("Filament"))? }
+    gone(root.open_subkey_with_flags(APPROVED, winreg::enums::KEY_SET_VALUE).and_then(|k| k.delete_value("Filament")))
 }
 
 #[derive(Serialize)]
@@ -283,13 +297,11 @@ fn set_autostart(app: State<App>, on: bool) -> Res<()> { write_autostart(on, app
 
 /// En mode administrateur, Windows lance la copie de Program Files, qui passe la main a la tache.
 fn write_autostart(on: bool, admin_start: bool) -> Res<()> {
-    let (k, _) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).create_subkey(RUN).map_err(|e| e.to_string())?;
-    if on {
+    let command = if on {
         let exe = if admin_start { admin::installed_exe()? } else { std::env::current_exe().map_err(|e| e.to_string())? };
-        k.set_value("Filament", &format!("\"{}\" --hidden", exe.display())).map_err(|e| e.to_string())
-    } else if autostart() {
-        k.delete_value("Filament").map_err(|e| e.to_string())
-    } else { Ok(()) }
+        Some(format!("\"{}\" --hidden", exe.display()))
+    } else { None };
+    register(&user_key(), command.as_deref()).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -405,4 +417,31 @@ fn main() {
         .expect("demarrage impossible");
     // Fermer la fenetre detruit l'interface ; le moteur reste dans la zone de notification.
     app.run(|_, e| if let RunEvent::ExitRequested { code: None, api, .. } = e { api.prevent_exit(); });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autostart_sees_and_lifts_a_windows_block() {
+        let path = format!(r"Software\FilamentTest{}", std::process::id());
+        let (root, _) = user_key().create_subkey(&path).unwrap();
+        assert!(!starts(&root));
+        register(&root, Some("\"f.exe\" --hidden")).unwrap();
+        assert!(starts(&root));
+        let (k, _) = root.create_subkey(APPROVED).unwrap();
+        let mark = |b: u8| k.set_raw_value("Filament", &winreg::RegValue { bytes: vec![b, 0, 0, 0, 200, 103, 231, 173, 250, 149, 221, 1].into(), vtype: winreg::enums::REG_BINARY }).unwrap();
+        mark(2);
+        assert!(starts(&root)); // autorise par Windows
+        mark(3);
+        assert!(!starts(&root)); // desactive dans le Gestionnaire des taches
+        register(&root, Some("\"f.exe\" --hidden")).unwrap();
+        assert!(starts(&root));
+        mark(3);
+        register(&root, None).unwrap();
+        register(&root, None).unwrap();
+        assert!(!starts(&root) && k.get_raw_value("Filament").is_err());
+        user_key().delete_subkey_all(&path).unwrap();
+    }
 }
